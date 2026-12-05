@@ -3,9 +3,9 @@
   "name": "Wahoo Fitness TNP",
   "codeowners": ["@kilianyp"],
   "config_flow": true,
-  "documentation": "https://github.com/kilianyp/hacs-wahoo-wftnp",
+  "documentation": "https://github.com/kilianyp/wahoo-wftnp",
   "iot_class": "local_push",
-  "issue_tracker": "https://github.com/kilianyp/hacs-wahoo-wftnp/issues",
+  "issue_tracker": "https://github.com/kilianyp/wahoo-wftnp/issues",
   "version": "0.4.1",
   "zeroconf": ["_wahoo-fitness-tnp._tcp.local."]
 }

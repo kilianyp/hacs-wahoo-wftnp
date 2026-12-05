@@ -46,7 +46,7 @@ At the time of this writing (late 2025) WFTNP is available on a wide range of in
 3. Add this repository URL and select category “Integration”:
 
 ```
-https://github.com/kilianyp/hacs-wahoo-wftnp
+https://github.com/kilianyp/wahoo-wftnp
 ```
 
 4. Install “Wahoo Kickr Core” from HACS.
