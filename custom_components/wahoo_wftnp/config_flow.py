@@ -3,15 +3,21 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict
+from typing import TYPE_CHECKING, Any, Dict
 
 import voluptuous as vol
 
 from homeassistant import config_entries
+from homeassistant.setup import async_setup_component
 from homeassistant.helpers.service_info.zeroconf import ZeroconfServiceInfo
 from homeassistant.data_entry_flow import AbortFlow, FlowResult
 
 from .const import (
+    CONF_ADDRESS,
+    CONF_SENSOR_CONNECTION,
+    CONF_CONTROL_CONNECTION,
+    CONNECTION_BLUETOOTH,
+    CONNECTION_TCP,
     CONF_HOST,
     CONF_HOSTNAME,
     CONF_LAST_SEEN_INTERVAL,
@@ -26,9 +32,14 @@ from .const import (
     DOMAIN,
 )
 from .migration import async_migrate_legacy_entry
-from .wftnp import WFTNPClient
+from .client.wftnp import WFTNPClient
+from .client.ftms import FTMS_SERVICE_UUID
 
 _LOGGER = logging.getLogger(__name__)
+CONNECTION_CHOICES = {CONNECTION_BLUETOOTH: "Bluetooth", CONNECTION_TCP: "Wi-Fi / TCP"}
+
+if TYPE_CHECKING:
+    from homeassistant.components.bluetooth import BluetoothServiceInfoBleak
 
 
 def _friendly_name(service_name: str) -> str:
@@ -48,8 +59,59 @@ class WahooKickrConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     def __init__(self) -> None:
         self._discovered: Dict[str, Dict[str, Any]] = {}
         self._zeroconf_device: Dict[str, Any] = {}
+        self._bluetooth_devices: Dict[str, Dict[str, str]] = {}
+        self._bluetooth_device: Dict[str, str] = {}
+        self._sensor_connection = CONNECTION_TCP
+        self._control_connection = CONNECTION_TCP
+        self._setting_control = False
+        self._pending_data: Dict[str, Any] = {}
 
     async def async_step_user(
+        self, user_input: Dict[str, Any] | None = None
+    ) -> FlowResult:
+        if user_input is not None:
+            self._sensor_connection = user_input[CONF_SENSOR_CONNECTION]
+            self._control_connection = user_input[CONF_CONTROL_CONNECTION]
+            if self._sensor_connection == CONNECTION_BLUETOOTH:
+                return await self.async_step_bluetooth_select()
+            return await self.async_step_tcp()
+        return self.async_show_form(
+            step_id="user",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(
+                        CONF_SENSOR_CONNECTION, default=CONNECTION_TCP
+                    ): vol.In(CONNECTION_CHOICES),
+                    vol.Required(
+                        CONF_CONTROL_CONNECTION, default=CONNECTION_TCP
+                    ): vol.In(CONNECTION_CHOICES),
+                }
+            ),
+        )
+
+    async def _finish_endpoint(self, data: Dict[str, Any]) -> FlowResult:
+        if self._setting_control:
+            self._pending_data.update(
+                {key: value for key, value in data.items() if key != CONF_NAME}
+            )
+            return self.async_create_entry(
+                title=self._pending_data[CONF_NAME], data=self._pending_data
+            )
+        self._pending_data = {
+            **data,
+            CONF_SENSOR_CONNECTION: self._sensor_connection,
+            CONF_CONTROL_CONNECTION: self._control_connection,
+        }
+        if self._control_connection == self._sensor_connection:
+            return self.async_create_entry(
+                title=data[CONF_NAME], data=self._pending_data
+            )
+        self._setting_control = True
+        if self._control_connection == CONNECTION_BLUETOOTH:
+            return await self.async_step_bluetooth_select()
+        return await self.async_step_tcp()
+
+    async def async_step_tcp(
         self, user_input: Dict[str, Any] | None = None
     ) -> FlowResult:
         if user_input is not None:
@@ -60,17 +122,16 @@ class WahooKickrConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             if not dev:
                 return self.async_abort(reason="not_found")
 
-            await self.async_set_unique_id(user_input["device"])
-            self._abort_if_unique_id_configured()
-            self._abort_if_host_configured(dev[CONF_HOST])
-
-            return self.async_create_entry(
-                title=dev[CONF_NAME],
-                data={
+            if not self._setting_control:
+                await self.async_set_unique_id(user_input["device"])
+                self._abort_if_unique_id_configured()
+                self._abort_if_host_configured(dev[CONF_HOST])
+            return await self._finish_endpoint(
+                {
                     CONF_NAME: dev[CONF_NAME],
                     CONF_HOST: dev[CONF_HOST],
                     CONF_PORT: dev[CONF_PORT],
-                },
+                }
             )
 
         await self._async_discover()
@@ -82,7 +143,102 @@ class WahooKickrConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         choices["manual"] = "Manual setup"
 
         schema = vol.Schema({vol.Required("device"): vol.In(choices)})
-        return self.async_show_form(step_id="user", data_schema=schema)
+        return self.async_show_form(
+            step_id="tcp",
+            data_schema=schema,
+            description_placeholders={
+                "purpose": "control" if self._setting_control else "sensor data"
+            },
+        )
+
+    async def async_step_bluetooth_select(
+        self, user_input: Dict[str, Any] | None = None
+    ) -> FlowResult:
+        if user_input is not None:
+            device = self._bluetooth_devices.get(user_input[CONF_ADDRESS])
+            if device is None:
+                return self.async_abort(reason="not_found")
+            self._bluetooth_device = device
+            if self._setting_control:
+                return await self._finish_endpoint(device)
+            await self.async_set_unique_id(device[CONF_ADDRESS])
+            self._abort_if_unique_id_configured()
+            return await self.async_step_bluetooth_confirm()
+
+        if not await async_setup_component(self.hass, "bluetooth", {}):
+            return self.async_abort(reason="bluetooth_unavailable")
+        from homeassistant.components import bluetooth
+
+        configured = self._async_current_ids()
+        configured |= {
+            entry.data[CONF_ADDRESS]
+            for entry in self._async_current_entries(include_ignore=False)
+            if CONF_ADDRESS in entry.data
+        }
+        self._bluetooth_devices = {
+            info.address: {CONF_ADDRESS: info.address, CONF_NAME: info.name}
+            for info in bluetooth.async_discovered_service_info(
+                self.hass, connectable=True
+            )
+            if str(FTMS_SERVICE_UUID) in {value.lower() for value in info.service_uuids}
+            and info.address not in configured
+        }
+        if not self._bluetooth_devices:
+            return self.async_abort(reason="no_bluetooth_devices")
+        choices = {
+            address: f"{device[CONF_NAME]} ({address})"
+            for address, device in self._bluetooth_devices.items()
+        }
+        return self.async_show_form(
+            step_id="bluetooth_select",
+            data_schema=vol.Schema({vol.Required(CONF_ADDRESS): vol.In(choices)}),
+            description_placeholders={
+                "purpose": "control" if self._setting_control else "sensor data"
+            },
+        )
+
+    async def async_step_bluetooth(
+        self, discovery_info: BluetoothServiceInfoBleak
+    ) -> FlowResult:
+        self._sensor_connection = CONNECTION_BLUETOOTH
+        self._control_connection = CONNECTION_BLUETOOTH
+        if any(
+            entry.data.get(CONF_ADDRESS) == discovery_info.address
+            for entry in self._async_current_entries(include_ignore=False)
+        ):
+            return self.async_abort(reason="already_configured")
+        await self.async_set_unique_id(discovery_info.address)
+        self._abort_if_unique_id_configured()
+        self._bluetooth_device = {
+            CONF_ADDRESS: discovery_info.address,
+            CONF_NAME: discovery_info.name,
+        }
+        return await self.async_step_bluetooth_confirm()
+
+    async def async_step_bluetooth_confirm(
+        self, user_input: Dict[str, Any] | None = None
+    ) -> FlowResult:
+        self._abort_if_unique_id_configured()
+        device = self._bluetooth_device
+        self.context["title_placeholders"] = {"name": device[CONF_NAME]}
+        if user_input is not None:
+            name = user_input.get(CONF_NAME) or device[CONF_NAME]
+            self._control_connection = user_input.get(
+                CONF_CONTROL_CONNECTION, self._control_connection
+            )
+            return await self._finish_endpoint({**device, CONF_NAME: name})
+        return self.async_show_form(
+            step_id="bluetooth_confirm",
+            data_schema=vol.Schema(
+                {
+                    vol.Optional(CONF_NAME, default=device[CONF_NAME]): str,
+                    vol.Optional(
+                        CONF_CONTROL_CONNECTION, default=self._control_connection
+                    ): vol.In(CONNECTION_CHOICES),
+                }
+            ),
+            description_placeholders={"name": device[CONF_NAME]},
+        )
 
     @staticmethod
     def async_get_options_flow(
@@ -96,31 +252,38 @@ class WahooKickrConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         errors = {}
 
         if user_input is not None:
-            await self.async_set_unique_id(user_input[CONF_HOST])
-            self._abort_if_unique_id_configured()
-            self._abort_if_host_configured(user_input[CONF_HOST])
-
-            return self.async_create_entry(
-                title=user_input.get(CONF_NAME) or user_input[CONF_HOST],
-                data={
+            if not self._setting_control:
+                await self.async_set_unique_id(user_input[CONF_HOST])
+                self._abort_if_unique_id_configured()
+                self._abort_if_host_configured(user_input[CONF_HOST])
+            return await self._finish_endpoint(
+                {
                     CONF_NAME: user_input.get(CONF_NAME) or user_input[CONF_HOST],
                     CONF_HOST: user_input[CONF_HOST],
                     CONF_PORT: user_input[CONF_PORT],
-                },
+                }
             )
 
-        schema = vol.Schema(
-            {
-                vol.Required(CONF_HOST): str,
-                vol.Optional(CONF_PORT, default=DEFAULT_PORT): int,
-                vol.Optional(CONF_NAME): str,
-            }
+        fields = {
+            vol.Required(CONF_HOST): str,
+            vol.Optional(CONF_PORT, default=DEFAULT_PORT): int,
+        }
+        if not self._setting_control:
+            fields[vol.Optional(CONF_NAME)] = str
+        return self.async_show_form(
+            step_id="manual",
+            data_schema=vol.Schema(fields),
+            errors=errors,
+            description_placeholders={
+                "purpose": "control" if self._setting_control else "sensor data"
+            },
         )
-        return self.async_show_form(step_id="manual", data_schema=schema, errors=errors)
 
     async def async_step_zeroconf(
         self, discovery_info: ZeroconfServiceInfo
     ) -> FlowResult:
+        self._sensor_connection = CONNECTION_TCP
+        self._control_connection = CONNECTION_TCP
         host = discovery_info.host
         port = discovery_info.port or DEFAULT_PORT
         service_name = discovery_info.name or ""
@@ -143,6 +306,12 @@ class WahooKickrConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self, user_input: Dict[str, Any] | None = None
     ) -> FlowResult:
         device = self._zeroconf_device
+        configured = self._find_entry_by_host(device[CONF_HOST], device[CONF_HOSTNAME])
+        if (
+            configured
+            and configured.data.get(CONF_SENSOR_CONNECTION) == CONNECTION_BLUETOOTH
+        ):
+            return self.async_abort(reason="already_configured")
         async_migrate_legacy_entry(
             self.hass,
             unique_id=self.unique_id or device[CONF_HOST],
@@ -154,12 +323,19 @@ class WahooKickrConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         )
         if user_input is not None:
             name = user_input.get(CONF_NAME) or device[CONF_NAME]
-            return self.async_create_entry(
-                title=name,
-                data={**device, CONF_NAME: name},
+            self._control_connection = user_input.get(
+                CONF_CONTROL_CONNECTION, self._control_connection
             )
+            return await self._finish_endpoint({**device, CONF_NAME: name})
 
-        schema = vol.Schema({vol.Optional(CONF_NAME, default=device[CONF_NAME]): str})
+        schema = vol.Schema(
+            {
+                vol.Optional(CONF_NAME, default=device[CONF_NAME]): str,
+                vol.Optional(
+                    CONF_CONTROL_CONNECTION, default=self._control_connection
+                ): vol.In(CONNECTION_CHOICES),
+            }
+        )
         return self.async_show_form(
             step_id="zeroconf_confirm",
             data_schema=schema,

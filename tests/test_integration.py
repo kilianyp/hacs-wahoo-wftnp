@@ -28,6 +28,8 @@ async def _setup_entry(
         domain=DOMAIN,
         title=title,
         data={
+            "sensor_connection": "tcp",
+            "control_connection": "tcp",
             "host": "host.docker.internal",
             "port": 36866,
             "name": title,
@@ -69,6 +71,7 @@ async def _setup_entry(
 
 async def test_setup_creates_entities_and_device(hass: HomeAssistant) -> None:
     entry = await _setup_entry(hass)
+    assert "bluetooth" not in hass.config.components
 
     device_reg = dr.async_get(hass)
     device = device_reg.async_get_device(identifiers={(DOMAIN, entry.entry_id)})
@@ -113,6 +116,8 @@ async def test_device_registry_uses_hardware_metadata(hass: HomeAssistant) -> No
         domain=DOMAIN,
         title="KICKR CORE",
         data={
+            "sensor_connection": "tcp",
+            "control_connection": "tcp",
             "host": "host.docker.internal",
             "port": 36866,
             "name": "KICKR CORE",
@@ -204,6 +209,8 @@ async def test_existing_short_entity_id_is_migrated_to_device_prefixed_id(
         domain=DOMAIN,
         title="KICKR CORE",
         data={
+            "sensor_connection": "tcp",
+            "control_connection": "tcp",
             "host": "host.docker.internal",
             "port": 36866,
             "name": "KICKR CORE",
@@ -257,6 +264,13 @@ async def test_existing_short_entity_id_is_migrated_to_device_prefixed_id(
 
 async def test_services_call_client_methods(hass: HomeAssistant) -> None:
     entry = await _setup_entry(hass)
+    from custom_components.wahoo_wftnp.client import ControlCapabilities
+
+    hass.data[DOMAIN]["entries"][
+        entry.entry_id
+    ]._client.capabilities = ControlCapabilities(
+        frozenset({"target_power", "indoor_bike_simulation"}), (0, 2200, 1)
+    )
 
     with (
         patch(
@@ -291,8 +305,8 @@ async def test_services_call_client_methods(hass: HomeAssistant) -> None:
             blocking=True,
         )
         set_grade.assert_awaited_once()
-        request_control.assert_awaited_once()
-        start_training.assert_awaited_once()
+        assert request_control.await_count == 2
+        assert start_training.await_count == 2
 
 
 async def test_config_entry_state(hass: HomeAssistant) -> None:
@@ -303,3 +317,13 @@ async def test_config_entry_state(hass: HomeAssistant) -> None:
     await hass.async_block_till_done()
 
     assert entry.state == ConfigEntryState.NOT_LOADED
+
+
+async def test_options_changes_reload_entry(hass):
+    entry = await _setup_entry(hass)
+    with patch.object(
+        hass.config_entries, "async_reload", new=AsyncMock()
+    ) as reload_entry:
+        hass.config_entries.async_update_entry(entry, options={"update_throttle": 2})
+        await hass.async_block_till_done()
+    reload_entry.assert_awaited_once_with(entry.entry_id)

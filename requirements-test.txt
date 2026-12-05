@@ -1,0 +1,9 @@
+pytest
+pytest-asyncio
+pytest-homeassistant-custom-component
+bleak
+bleak-retry-connector==4.7.1
+# Imported by Home Assistant's Bluetooth/USB setup during tests.
+aiousbwatcher
+dbus-fast
+pyserial

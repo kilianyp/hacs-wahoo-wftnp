@@ -5,7 +5,7 @@ from __future__ import annotations
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.device_registry import CONNECTION_BLUETOOTH, DeviceInfo
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import slugify
@@ -41,6 +41,9 @@ class KickrConnectionSwitch(CoordinatorEntity[WahooKickrCoordinator], SwitchEnti
     def device_info(self) -> DeviceInfo:
         return DeviceInfo(
             identifiers={(DOMAIN, self._entry_id)},
+            connections={(CONNECTION_BLUETOOTH, self.coordinator.address)}
+            if self.coordinator.address
+            else set(),
             name=self._device_name,
             manufacturer=self.coordinator.manufacturer,
             model=self.coordinator.model,

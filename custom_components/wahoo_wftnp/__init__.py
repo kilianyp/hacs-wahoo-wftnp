@@ -7,10 +7,19 @@ from typing import Any, Dict
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, ServiceCall
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import (
+    ConfigEntryError,
+    ConfigEntryNotReady,
+    HomeAssistantError,
+)
 from homeassistant.helpers import config_validation as cv
+from homeassistant.setup import async_setup_component
 
 from .const import (
+    CONF_SENSOR_CONNECTION,
+    CONF_CONTROL_CONNECTION,
+    CONNECTION_BLUETOOTH,
+    CONNECTION_TCP,
     DOMAIN,
     SERVICE_REQUEST_CONTROL,
     SERVICE_RESET,
@@ -35,6 +44,19 @@ async def async_setup(hass: HomeAssistant, config: Dict[str, Any]) -> bool:
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    if any(
+        entry.data.get(key) not in (CONNECTION_TCP, CONNECTION_BLUETOOTH)
+        for key in (CONF_SENSOR_CONNECTION, CONF_CONTROL_CONNECTION)
+    ):
+        raise ConfigEntryError(
+            "Re-add the trainer to select its sensor and control connections"
+        )
+    if CONNECTION_BLUETOOTH in (
+        entry.data[CONF_SENSOR_CONNECTION],
+        entry.data[CONF_CONTROL_CONNECTION],
+    ):
+        if not await async_setup_component(hass, "bluetooth", {}):
+            raise ConfigEntryNotReady("Bluetooth could not be set up")
     coordinator = WahooKickrCoordinator(hass, entry)
     await coordinator.async_setup()
     try:
@@ -45,12 +67,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data[DOMAIN]["entries"][entry.entry_id] = coordinator
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    entry.async_on_unload(entry.add_update_listener(_async_options_updated))
 
     if not hass.data[DOMAIN]["services_registered"]:
         _register_services(hass)
         hass.data[DOMAIN]["services_registered"] = True
 
     return True
+
+
+async def _async_options_updated(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    await hass.config_entries.async_reload(entry.entry_id)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:

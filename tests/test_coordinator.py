@@ -30,6 +30,8 @@ async def test_idle_packets_do_not_reset_activity_timer(hass: HomeAssistant) -> 
         domain=DOMAIN,
         title="KICKR CORE",
         data={
+            "sensor_connection": "tcp",
+            "control_connection": "tcp",
             CONF_HOST: "host.docker.internal",
             CONF_PORT: 36866,
             CONF_NAME: "KICKR CORE",
@@ -71,6 +73,8 @@ async def test_manual_disconnect_sets_state_and_closes_client(
         domain=DOMAIN,
         title="KICKR CORE",
         data={
+            "sensor_connection": "tcp",
+            "control_connection": "tcp",
             CONF_HOST: "host.docker.internal",
             CONF_PORT: 36866,
             CONF_NAME: "KICKR CORE",
@@ -95,6 +99,8 @@ async def test_manual_disconnect_skips_background_reconnect(
         domain=DOMAIN,
         title="KICKR CORE",
         data={
+            "sensor_connection": "tcp",
+            "control_connection": "tcp",
             CONF_HOST: "host.docker.internal",
             CONF_PORT: 36866,
             CONF_NAME: "KICKR CORE",
@@ -119,6 +125,8 @@ async def test_manual_connect_reconnects_when_disconnected(
         domain=DOMAIN,
         title="KICKR CORE",
         data={
+            "sensor_connection": "tcp",
+            "control_connection": "tcp",
             CONF_HOST: "host.docker.internal",
             CONF_PORT: 36866,
             CONF_NAME: "KICKR CORE",
@@ -129,7 +137,9 @@ async def test_manual_connect_reconnects_when_disconnected(
     coordinator._connected = False
     coordinator._manual_disconnect = True
 
-    with patch.object(coordinator, "_connect_and_init", new=AsyncMock()) as connect_init:
+    with patch.object(
+        coordinator, "_connect_and_init", new=AsyncMock()
+    ) as connect_init:
         await coordinator.async_connect()
 
     connect_init.assert_awaited_once()
@@ -143,6 +153,8 @@ async def test_control_request_fails_when_manually_disconnected(
         domain=DOMAIN,
         title="KICKR CORE",
         data={
+            "sensor_connection": "tcp",
+            "control_connection": "tcp",
             CONF_HOST: "host.docker.internal",
             CONF_PORT: 36866,
             CONF_NAME: "KICKR CORE",

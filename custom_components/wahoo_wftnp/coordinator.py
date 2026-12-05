@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import logging
 import time
 from datetime import timedelta
-from typing import Any, Dict
+from typing import Any, AsyncIterator, Dict
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -15,6 +16,10 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from homeassistant.util import dt as dt_util
 
 from .const import (
+    CONF_ADDRESS,
+    CONF_SENSOR_CONNECTION,
+    CONF_CONTROL_CONNECTION,
+    CONNECTION_BLUETOOTH,
     CONF_HOST,
     CONF_LAST_SEEN_INTERVAL,
     CONF_NAME,
@@ -25,13 +30,9 @@ from .const import (
     DEFAULT_SLEEP_TIMEOUT,
     DEFAULT_UPDATE_THROTTLE,
 )
-from .wftnp import (
-    FTMSControlPointError,
-    INDOOR_BIKE_DATA_UUID,
-    WFTNPClient,
-    WFTNPError,
-    parse_indoor_bike_data,
-)
+from .client import FTMSError
+from .client.ftms import FTMSClient
+from .client.wftnp import WFTNPClient
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -60,13 +61,23 @@ class WahooKickrCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
             name=entry_data.get(CONF_NAME),
             update_interval=timedelta(seconds=30),
         )
-        self._host: str = entry_data[CONF_HOST]
-        self._port: int = entry_data[CONF_PORT]
+        self._address: str | None = entry_data.get(CONF_ADDRESS)
+        self._host: str | None = entry_data.get(CONF_HOST)
+        self._port: int | None = entry_data.get(CONF_PORT)
 
-        self._client = WFTNPClient()
+        self._sensor_connection = entry_data[CONF_SENSOR_CONNECTION]
+        self._control_connection = entry_data[CONF_CONTROL_CONNECTION]
+        self._client = self._make_client(self._sensor_connection, self._on_disconnected)
+        self._control_client = (
+            self._client
+            if self._control_connection == self._sensor_connection
+            else self._make_client(
+                self._control_connection, self._on_control_disconnected
+            )
+        )
+        self._control_connected = False
         self._lock = asyncio.Lock()
         self._connected = False
-        self._has_control = False
         self._manufacturer = "Wahoo"
         self._model = "KICKR CORE"
         self._unsub_poll = None
@@ -86,12 +97,8 @@ class WahooKickrCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
         self._last_seen_publish_monotonic = 0.0
 
     @property
-    def host(self) -> str:
-        return self._host
-
-    @property
-    def port(self) -> int:
-        return self._port
+    def address(self) -> str | None:
+        return self._address
 
     @property
     def is_connected(self) -> bool:
@@ -110,13 +117,7 @@ class WahooKickrCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
         return self._manual_disconnect
 
     async def async_setup(self) -> None:
-        async def on_notify(char_uuid, value: bytes) -> None:
-            if char_uuid == INDOOR_BIKE_DATA_UUID:
-                data = parse_indoor_bike_data(value)
-                if data:
-                    await self._handle_indoor_bike_data(data)
-
-        self._client.set_notification_callback(on_notify)
+        self._client.set_data_callback(self._handle_indoor_bike_data)
         try:
             await self._connect_and_init()
         except Exception as err:
@@ -183,7 +184,6 @@ class WahooKickrCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
                 if self._connected:
                     await self._client.close()
                     self._connected = False
-                    self._has_control = False
                 return self.data or {}
 
             if not self._connected:
@@ -198,7 +198,7 @@ class WahooKickrCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
     async def _verify_connection(self) -> None:
         """Verify connection is alive and reconnect if needed."""
         try:
-            await asyncio.wait_for(self._client.discover_services(), timeout=3.0)
+            await asyncio.wait_for(self._client.check_connection(), timeout=3.0)
         except asyncio.TimeoutError:
             _LOGGER.warning("Connection check timed out; reconnecting")
             self._connected = False
@@ -222,25 +222,75 @@ class WahooKickrCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
             _LOGGER.warning("Kickr Core reconnect failed: %s", err)
             raise UpdateFailed(f"Reconnect failed: {err}") from err
 
-    async def _ensure_control(self) -> None:
-        """Ensure we have control of the trainer. Request it if needed."""
-        await self._ensure_connected()
+    def _make_client(self, connection: str, on_disconnect) -> FTMSClient:
+        if connection == CONNECTION_BLUETOOTH:
+            from homeassistant.components.bluetooth import async_ble_device_from_address
 
-        if self._has_control:
+            from .client.bluetooth import BluetoothFTMSClient
+
+            return BluetoothFTMSClient(
+                lambda: async_ble_device_from_address(
+                    self.hass, self._address, connectable=True
+                ),
+                on_disconnect,
+            )
+        return WFTNPClient(self._host, self._port)
+
+    async def _connect_transport(self, client: FTMSClient, *, monitor: bool) -> None:
+        await asyncio.wait_for(client.connect(), timeout=15)
+        await asyncio.wait_for(
+            client.ftms_init(
+                subscribe_indoor_bike_data=monitor, subscribe_status=False
+            ),
+            timeout=10,
+        )
+
+    async def _release_control_connection(self) -> None:
+        if self._control_client is self._client:
             return
-
-        _LOGGER.info("Requesting control of trainer")
         try:
-            await self._client.request_control()
-            await self._client.start_training()
-            self._has_control = True
-            _LOGGER.info("Successfully acquired control of trainer")
-        except FTMSControlPointError as err:
-            _LOGGER.error("Control point refused training control: %s", err)
-            raise RuntimeError(f"Failed to acquire control: {err}") from err
-        except WFTNPError as err:
-            _LOGGER.error("Control point handshake failed: %s", err)
-            raise RuntimeError(f"Failed to acquire control: {err}") from err
+            await self._control_client.close()
+        finally:
+            self._control_connected = False
+
+    @asynccontextmanager
+    async def _control_session(
+        self, setting: str | None = None, value: float | None = None
+    ) -> AsyncIterator[FTMSClient]:
+        """Open a control transport only for an explicit action, never on refresh."""
+        async with self._lock:
+            if self._manual_disconnect:
+                raise RuntimeError(
+                    "Trainer is manually disconnected; re-enable connection in the UI first"
+                )
+            try:
+                if self._control_client is self._client:
+                    await self._ensure_connected()
+                else:
+                    if self._control_connected:
+                        try:
+                            await asyncio.wait_for(
+                                self._control_client.check_connection(), timeout=3
+                            )
+                        except Exception:
+                            await self._release_control_connection()
+                    if not self._control_connected:
+                        await self._connect_transport(
+                            self._control_client,
+                            monitor=False,
+                        )
+                        self._control_connected = True
+                if setting is not None:
+                    self._control_client.capabilities.validate(setting, value)
+                # Always reacquire: another app may have taken control since the last action.
+                await self._control_client.request_control()
+                yield self._control_client
+            except FTMSError as err:
+                await self._release_control_connection()
+                raise RuntimeError(f"Trainer control failed: {err}") from err
+            except BaseException:
+                await self._release_control_connection()
+                raise
 
     async def _ensure_connected(self) -> None:
         if self._manual_disconnect:
@@ -254,11 +304,10 @@ class WahooKickrCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
     async def async_disconnect(self) -> None:
         async with self._lock:
             self._manual_disconnect = True
-            self._has_control = False
 
-            if self._connected:
-                await self._client.close()
-                self._connected = False
+            await self._release_control_connection()
+            await self._client.close()
+            self._connected = False
 
         self.async_update_listeners()
 
@@ -274,6 +323,7 @@ class WahooKickrCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
         if self._unsub_poll:
             self._unsub_poll()
             self._unsub_poll = None
+        await self._release_control_connection()
         await self._client.close()
         self._connected = False
         self._manual_disconnect = False
@@ -283,27 +333,33 @@ class WahooKickrCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
             if self._connected:
                 await self._client.close()
                 self._connected = False
-            await self._client.connect(self._host, self._port)
-            await self._client.ftms_init(
-                subscribe_indoor_bike_data=True, subscribe_status=False
-            )
+            await self._connect_transport(self._client, monitor=True)
             await self._refresh_device_metadata()
             self._connected = True
             self._reconnect_notice_sent = False
             _LOGGER.info(
                 "Connected in monitoring mode - control will be requested when needed"
             )
-            self._has_control = False
         except Exception as err:  # broad to surface in config flow
             _LOGGER.warning(
-                "Failed to connect to Kickr Core at %s:%s: %s",
-                self._host,
-                self._port,
+                "Failed to connect to trainer %s: %s",
+                self._address
+                if self._sensor_connection == CONNECTION_BLUETOOTH
+                else f"{self._host}:{self._port}",
                 err,
             )
             await self._client.close()
             self._connected = False
             raise
+
+    def _on_disconnected(self) -> None:
+        """Mark Bluetooth sensor data unavailable until the next reconnect."""
+        self._connected = False
+        self.async_set_update_error(UpdateFailed("Bluetooth trainer disconnected"))
+
+    def _on_control_disconnected(self) -> None:
+        # Control is reconnected only by the next explicit action.
+        self._control_connected = False
 
     async def _refresh_device_metadata(self) -> None:
         """Best-effort read of manufacturer/model from hardware."""
@@ -319,9 +375,9 @@ class WahooKickrCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
             self._model = model
 
     async def async_set_erg_watts(self, watts: int) -> None:
-        async with self._lock:
-            await self._ensure_control()
-            await self._client.set_erg_watts(watts)
+        async with self._control_session("target_power", watts) as client:
+            await client.start_training()
+            await client.set_erg_watts(watts)
 
     async def async_set_grade(
         self,
@@ -330,29 +386,28 @@ class WahooKickrCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
         crr: float = 0.0040,
         cw: float = 0.510,
     ) -> None:
-        async with self._lock:
-            await self._ensure_control()
-            await self._client.set_grade(
-                grade_percent,
-                wind_mps=wind_mps,
-                crr=crr,
-                cw=cw,
-            )
+        async with self._control_session("indoor_bike_simulation") as client:
+            await client.start_training()
+            await client.set_grade(grade_percent, wind_mps=wind_mps, crr=crr, cw=cw)
 
     async def async_request_control(self) -> None:
-        async with self._lock:
-            await self._ensure_control()
+        async with self._control_session():
+            pass
 
     async def async_reset(self) -> None:
-        async with self._lock:
-            await self._ensure_control()
-            await self._client.reset()
+        async with self._control_session() as client:
+            try:
+                await client.reset()
+            finally:
+                await self._release_control_connection()
 
     async def async_start_training(self) -> None:
-        async with self._lock:
-            await self._ensure_control()
+        async with self._control_session() as client:
+            await client.start_training()
 
     async def async_stop_training(self) -> None:
-        async with self._lock:
-            await self._ensure_control()
-            await self._client.stop_training()
+        async with self._control_session() as client:
+            try:
+                await client.stop_training()
+            finally:
+                await self._release_control_connection()

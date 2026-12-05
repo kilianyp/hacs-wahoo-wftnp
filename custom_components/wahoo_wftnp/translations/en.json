@@ -1,32 +1,59 @@
 {
   "config": {
     "step": {
-      "user": {
-        "title": "Wahoo Kickr Core",
-        "description": "Select a discovered trainer or set up manually.",
-        "data": {
-          "device": "Device"
-        }
-      },
       "manual": {
         "title": "Manual setup",
         "data": {
           "host": "Host",
           "port": "Port",
           "name": "Name"
-        }
+        },
+        "description": "Enter the trainer endpoint for {purpose}."
       },
       "zeroconf_confirm": {
         "title": "Discovered Wahoo trainer",
-        "description": "Do you want to add {name}?",
+        "description": "Add {name} using Wi-Fi / TCP for sensor data? For background monitoring alongside Zwift, Bluetooth sensors and Bluetooth control are recommended because they share one open connection. TCP sensor monitoring can block the training app on the tested KICKR CORE V2. To select Bluetooth sensors instead, start setup manually.",
         "data": {
-          "name": "Name"
+          "name": "Name",
+          "control_connection": "Control connection"
+        }
+      },
+      "tcp": {
+        "title": "Wi-Fi / TCP setup",
+        "description": "Select a discovered trainer for {purpose} or set up manually.",
+        "data": {
+          "device": "Device"
+        }
+      },
+      "user": {
+        "title": "Wahoo trainer connections",
+        "description": "Recommended when Bluetooth is available: Bluetooth for both sensors and control. This reuses the open sensor connection for control actions and supports background monitoring alongside Zwift. Wi-Fi / TCP works without Bluetooth. A separate control connection opens on the first action and is reused until Stop training, Reset or disconnect.",
+        "data": {
+          "sensor_connection": "Sensor connection",
+          "control_connection": "Control connection"
+        }
+      },
+      "bluetooth_select": {
+        "title": "Bluetooth trainer",
+        "description": "Select a Bluetooth trainer for {purpose} from Home Assistant discovery.",
+        "data": {
+          "address": "Trainer"
+        }
+      },
+      "bluetooth_confirm": {
+        "title": "Connect over Bluetooth",
+        "description": "Add {name} for Bluetooth sensor monitoring? Bluetooth control is recommended: it reuses the open sensor connection, avoiding connection setup for control actions. Monitoring does not request control. Explicit control actions can compete with your training app. If you choose TCP control, it opens on the first action and is reused until Stop training, Reset or disconnect.",
+        "data": {
+          "name": "Name",
+          "control_connection": "Control connection"
         }
       }
     },
     "abort": {
       "not_found": "Device no longer found.",
-      "already_configured": "Device is already configured."
+      "already_configured": "Device is already configured.",
+      "no_bluetooth_devices": "No unconfigured Bluetooth FTMS trainers found. Power on the trainer and check that Home Assistant has a Bluetooth adapter or an active Bluetooth proxy nearby.",
+      "bluetooth_unavailable": "Home Assistant could not set up Bluetooth. Check your Bluetooth adapter or proxy configuration."
     },
     "flow_title": "{name}"
   },

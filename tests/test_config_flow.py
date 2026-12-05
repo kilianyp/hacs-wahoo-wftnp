@@ -69,6 +69,8 @@ async def test_zeroconf_asks_for_confirmation_and_name(hass: HomeAssistant) -> N
     assert result["title"] == "Büro Trainer"
     assert result["result"].unique_id == SERVICE_NAME
     assert result["data"] == {
+        "sensor_connection": "tcp",
+        "control_connection": "tcp",
         CONF_NAME: "Büro Trainer",
         CONF_HOST: IP,
         CONF_HOSTNAME: HOSTNAME,
@@ -133,6 +135,9 @@ async def test_manual_setup_aborts_when_host_already_configured(
     ):
         result = await hass.config_entries.flow.async_init(
             DOMAIN, context={"source": config_entries.SOURCE_USER}
+        )
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {"sensor_connection": "tcp", "control_connection": "tcp"}
         )
     assert result["step_id"] == "manual"
 
@@ -268,6 +273,9 @@ async def test_manual_setup_aborts_after_legacy_entry_is_rediscovered(
         result = await hass.config_entries.flow.async_init(
             DOMAIN, context={"source": config_entries.SOURCE_USER}
         )
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {"sensor_connection": "tcp", "control_connection": "tcp"}
+        )
 
     result = await hass.config_entries.flow.async_configure(
         result["flow_id"], {CONF_HOST: manual_host, CONF_PORT: 36866}
@@ -292,6 +300,9 @@ async def test_zeroconf_confirmation_rechecks_for_manual_entry(
         manual = await hass.config_entries.flow.async_init(
             DOMAIN, context={"source": config_entries.SOURCE_USER}
         )
+        manual = await hass.config_entries.flow.async_configure(
+            manual["flow_id"], {"sensor_connection": "tcp", "control_connection": "tcp"}
+        )
     manual = await hass.config_entries.flow.async_configure(
         manual["flow_id"], {CONF_HOST: manual_host, CONF_PORT: 36866}
     )
@@ -306,3 +317,200 @@ async def test_zeroconf_confirmation_rechecks_for_manual_entry(
     assert entry.unique_id == SERVICE_NAME
     assert entry.data[CONF_HOST] == IP
     assert entry.data[CONF_HOSTNAME] == HOSTNAME
+
+
+async def test_user_chooses_bluetooth_or_tcp(hass):
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": config_entries.SOURCE_USER}
+    )
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "user"
+    assert {str(key) for key in result["data_schema"].schema} == {
+        "sensor_connection",
+        "control_connection",
+    }
+
+
+def _bluetooth_discovery(address="AA:BB:CC:DD:EE:FF", name="KICKR CORE"):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        address=address,
+        name=name,
+        service_uuids=["00001826-0000-1000-8000-00805f9b34fb"],
+    )
+
+
+async def test_bluetooth_discovery_confirms_and_creates_address_only_entry(hass):
+    info = _bluetooth_discovery()
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": config_entries.SOURCE_BLUETOOTH}, data=info
+    )
+    assert result["step_id"] == "bluetooth_confirm"
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_NAME: "My trainer"}
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert result["data"] == {
+        "address": info.address,
+        CONF_NAME: "My trainer",
+        "sensor_connection": "bluetooth",
+        "control_connection": "bluetooth",
+    }
+    assert result["result"].unique_id == info.address
+
+
+async def test_bluetooth_discovery_aborts_already_configured_address(hass):
+    info = _bluetooth_discovery()
+    MockConfigEntry(
+        domain=DOMAIN,
+        unique_id=info.address,
+        data={"address": info.address, CONF_NAME: info.name},
+    ).add_to_hass(hass)
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": config_entries.SOURCE_BLUETOOTH}, data=info
+    )
+    assert result["reason"] == "already_configured"
+
+
+async def test_manual_bluetooth_selection_uses_home_assistant_discovery(hass):
+    info = _bluetooth_discovery()
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": config_entries.SOURCE_USER}
+    )
+    with patch(
+        "homeassistant.components.bluetooth.async_discovered_service_info",
+        return_value=[info],
+    ) as discovered:
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            {"sensor_connection": "bluetooth", "control_connection": "bluetooth"},
+        )
+    discovered.assert_called_once_with(hass, connectable=True)
+    assert result["step_id"] == "bluetooth_select"
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"address": info.address}
+    )
+    assert result["step_id"] == "bluetooth_confirm"
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
+    assert result["data"] == {
+        "address": info.address,
+        CONF_NAME: info.name,
+        "sensor_connection": "bluetooth",
+        "control_connection": "bluetooth",
+    }
+
+
+async def test_manual_bluetooth_selection_reports_no_available_devices(hass):
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": config_entries.SOURCE_USER}
+    )
+    with patch(
+        "homeassistant.components.bluetooth.async_discovered_service_info",
+        return_value=[],
+    ):
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            {"sensor_connection": "bluetooth", "control_connection": "bluetooth"},
+        )
+    assert result["reason"] == "no_bluetooth_devices"
+
+
+async def test_bluetooth_sensors_with_tcp_control_collects_both_endpoints(hass):
+    info = _bluetooth_discovery()
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": config_entries.SOURCE_BLUETOOTH}, data=info
+    )
+    with patch(
+        "custom_components.wahoo_wftnp.config_flow.WFTNPClient.discover",
+        return_value={},
+    ):
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {CONF_NAME: "My trainer", "control_connection": "tcp"}
+        )
+    assert result["step_id"] == "manual"
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_HOST: "trainer.local", CONF_PORT: 36866}
+    )
+    assert result["data"] == {
+        "address": info.address,
+        CONF_NAME: "My trainer",
+        CONF_HOST: "trainer.local",
+        CONF_PORT: 36866,
+        "sensor_connection": "bluetooth",
+        "control_connection": "tcp",
+    }
+    assert result["result"].unique_id == info.address
+
+
+async def test_tcp_sensors_with_bluetooth_control_keeps_sensor_identity_and_name(hass):
+    info = _bluetooth_discovery()
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": config_entries.SOURCE_USER}
+    )
+    with patch(
+        "custom_components.wahoo_wftnp.config_flow.WFTNPClient.discover",
+        return_value={},
+    ):
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            {"sensor_connection": "tcp", "control_connection": "bluetooth"},
+        )
+    with patch(
+        "homeassistant.components.bluetooth.async_discovered_service_info",
+        return_value=[info],
+    ):
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            {CONF_NAME: "My trainer", CONF_HOST: "trainer.local", CONF_PORT: 36866},
+        )
+    assert result["step_id"] == "bluetooth_select"
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"address": info.address}
+    )
+    assert result["data"] == {
+        "address": info.address,
+        CONF_NAME: "My trainer",
+        CONF_HOST: "trainer.local",
+        CONF_PORT: 36866,
+        "sensor_connection": "tcp",
+        "control_connection": "bluetooth",
+    }
+    assert result["result"].unique_id == "trainer.local"
+
+
+async def test_bluetooth_discovery_does_not_duplicate_a_control_endpoint(hass):
+    info = _bluetooth_discovery()
+    MockConfigEntry(
+        domain=DOMAIN,
+        unique_id="trainer.local",
+        data={
+            "sensor_connection": "tcp",
+            "control_connection": "bluetooth",
+            "address": info.address,
+            CONF_HOST: "trainer.local",
+            CONF_PORT: 36866,
+            CONF_NAME: "Trainer",
+        },
+    ).add_to_hass(hass)
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": config_entries.SOURCE_BLUETOOTH}, data=info
+    )
+    assert result["reason"] == "already_configured"
+
+
+async def test_zeroconf_does_not_duplicate_a_control_endpoint(hass):
+    MockConfigEntry(
+        domain=DOMAIN,
+        unique_id="AA:BB:CC:DD:EE:FF",
+        data={
+            "sensor_connection": "bluetooth",
+            "control_connection": "tcp",
+            "address": "AA:BB:CC:DD:EE:FF",
+            CONF_HOST: IP,
+            CONF_PORT: 36866,
+            CONF_NAME: "Trainer",
+        },
+    ).add_to_hass(hass)
+    result = await _start_zeroconf(hass)
+    assert result["reason"] == "already_configured"

@@ -15,7 +15,7 @@ from homeassistant.components.sensor import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
-from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.device_registry import CONNECTION_BLUETOOTH, DeviceInfo
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.const import UnitOfPower, UnitOfSpeed
@@ -120,6 +120,9 @@ class KickrSensor(CoordinatorEntity[WahooKickrCoordinator], SensorEntity):
     def device_info(self) -> DeviceInfo:
         return DeviceInfo(
             identifiers={(DOMAIN, self._entry_id)},
+            connections={(CONNECTION_BLUETOOTH, self.coordinator.address)}
+            if self.coordinator.address
+            else set(),
             name=self._device_name,
             manufacturer=self.coordinator.manufacturer,
             model=self.coordinator.model,
