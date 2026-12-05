@@ -13,6 +13,7 @@ from homeassistant.data_entry_flow import AbortFlow, FlowResult
 
 from .const import (
     CONF_HOST,
+    CONF_HOSTNAME,
     CONF_LAST_SEEN_INTERVAL,
     CONF_NAME,
     CONF_PORT,
@@ -24,6 +25,7 @@ from .const import (
     DEFAULT_UPDATE_THROTTLE,
     DOMAIN,
 )
+from .migration import async_migrate_legacy_entry
 from .wftnp import WFTNPClient
 
 _LOGGER = logging.getLogger(__name__)
@@ -122,21 +124,18 @@ class WahooKickrConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         host = discovery_info.host
         port = discovery_info.port or DEFAULT_PORT
         service_name = discovery_info.name or ""
-        hostname = getattr(discovery_info, "hostname", None) or ""
+        hostname = discovery_info.hostname
         unique_id = service_name or host
 
         await self.async_set_unique_id(unique_id)
-        self._abort_if_unique_id_configured(updates={CONF_HOST: host, CONF_PORT: port})
-
-        # Entries created before 0.4.1 used the host (IP or mDNS hostname) as
-        # unique_id, so discovery could not match them and created a duplicate.
-        # Adopt such an entry instead of offering the trainer a second time.
-        if entry := self._find_entry_by_host(host, hostname):
-            self.hass.config_entries.async_update_entry(entry, unique_id=unique_id)
-            return self.async_abort(reason="already_configured")
 
         name = _friendly_name(service_name) or "Wahoo Kickr Core"
-        self._zeroconf_device = {CONF_NAME: name, CONF_HOST: host, CONF_PORT: port}
+        self._zeroconf_device = {
+            CONF_NAME: name,
+            CONF_HOST: host,
+            CONF_HOSTNAME: hostname,
+            CONF_PORT: port,
+        }
         self.context["title_placeholders"] = {"name": name}
         return await self.async_step_zeroconf_confirm()
 
@@ -144,6 +143,15 @@ class WahooKickrConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self, user_input: Dict[str, Any] | None = None
     ) -> FlowResult:
         device = self._zeroconf_device
+        async_migrate_legacy_entry(
+            self.hass,
+            unique_id=self.unique_id or device[CONF_HOST],
+            host=device[CONF_HOST],
+            hostname=device[CONF_HOSTNAME],
+        )
+        self._abort_if_unique_id_configured(
+            updates={key: device[key] for key in (CONF_HOST, CONF_HOSTNAME, CONF_PORT)}
+        )
         if user_input is not None:
             name = user_input.get(CONF_NAME) or device[CONF_NAME]
             return self.async_create_entry(
@@ -164,6 +172,7 @@ class WahooKickrConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             known = {
                 _normalize_host(entry.unique_id or ""),
                 _normalize_host(str(entry.data.get(CONF_HOST, ""))),
+                _normalize_host(entry.data.get(CONF_HOSTNAME, "")),
             }
             if candidates & known:
                 return entry

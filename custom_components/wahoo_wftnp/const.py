@@ -4,6 +4,7 @@ DOMAIN = "wahoo_wftnp"
 NAME = "Wahoo Fitness TNP"
 
 CONF_HOST = "host"
+CONF_HOSTNAME = "hostname"
 CONF_PORT = "port"
 CONF_NAME = "name"
 CONF_SLEEP_TIMEOUT = "sleep_timeout"
